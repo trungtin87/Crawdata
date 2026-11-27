@@ -1,0 +1,6 @@
+{
+  "name": "LocalClip Browser",
+  "description": "Trình duyệt di động local-first tối ưu thao tác một tay, hỗ trợ bắt media đa nền tảng, dịch toàn trang trực quan và lưu bài viết sang Markdown kèm thư mục ảnh độc lập.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
