@@ -193,19 +193,77 @@ interface XLegacyMedia {
 interface XTweetResultLike {
   rest_id?: string;
   tweet?: XTweetResultLike;
+  quoted_status_result?: { result?: XTweetResultLike };
   legacy?: {
     id_str?: string;
     full_text?: string;
     extended_entities?: { media?: XLegacyMedia[] };
     entities?: { media?: XLegacyMedia[] };
+    retweeted_status_result?: { result?: XTweetResultLike };
   };
 }
 
-async function resolveXChannel(handle: string, finalUrl: string): Promise<PlatformRichOverride | null> {
+function unwrapXTweet(node: XTweetResultLike | undefined): XTweetResultLike | undefined {
+  if (!node) return undefined;
+  return node.tweet || node;
+}
+
+async function resolveXChannel(
+  handle: string,
+  finalUrl: string,
+  cookie?: string,
+  hasUserCookie = false
+): Promise<PlatformRichOverride | null> {
   let userId = '';
   let displayName = `@${handle}`;
   let bio = '';
   let followers = 0;
+
+  const ct0 = cookie?.match(/ct0=([^;\s]+)/i)?.[1] || '';
+  const authToken = cookie?.match(/auth_token=([^;\s]+)/i)?.[1] || '';
+  const hasAuthCookie = Boolean(authToken && ct0);
+
+  let guestToken = '';
+  const ensureGuestToken = async () => {
+    if (guestToken) return guestToken;
+    try {
+      const gResp = await fetch('https://api.x.com/1.1/guest/activate.json', {
+        method: 'POST',
+        headers: {
+          Authorization: X_PUBLIC_BEARER,
+          'User-Agent': DESKTOP_UA,
+        },
+        signal: AbortSignal.timeout(8000),
+      });
+      if (gResp.ok) {
+        const gJson = (await gResp.json()) as { guest_token?: string };
+        guestToken = gJson.guest_token || '';
+      }
+    } catch {
+      // ignore
+    }
+    return guestToken;
+  };
+
+  const buildXHeaders = async (): Promise<Record<string, string> | null> => {
+    if (hasAuthCookie && cookie) {
+      return {
+        Authorization: X_PUBLIC_BEARER,
+        Cookie: cookie,
+        'x-csrf-token': ct0,
+        'x-twitter-auth-type': 'OAuth2Session',
+        'x-twitter-active-user': 'yes',
+        'User-Agent': DESKTOP_UA,
+      };
+    }
+    const gt = await ensureGuestToken();
+    if (!gt) return null;
+    return {
+      Authorization: X_PUBLIC_BEARER,
+      'x-guest-token': gt,
+      'User-Agent': DESKTOP_UA,
+    };
+  };
 
   try {
     const fxResp = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(handle)}`, {
@@ -233,33 +291,70 @@ async function resolveXChannel(handle: string, finalUrl: string): Promise<Platfo
       }
     }
   } catch {
-    // continue
+    // fallback to X GraphQL UserByScreenName
+  }
+
+  const xHeaders = await buildXHeaders();
+  if (!userId && xHeaders) {
+    try {
+      const ubVars = JSON.stringify({ screen_name: handle, withSafetyModeUserFields: true });
+      const ubFeats = JSON.stringify({
+        hidden_profile_subscriptions_enabled: true,
+        rweb_tipjar_consumption_enabled: true,
+        responsive_web_graphql_exclude_directive_enabled: true,
+        verified_phone_label_enabled: false,
+        subscriptions_verification_info_is_identity_verified_enabled: true,
+        subscriptions_verification_info_verified_since_enabled: true,
+        highlights_tweets_tab_ui_enabled: true,
+        responsive_web_twitter_article_notes_tab_enabled: true,
+        subscriptions_feature_can_gift_premium: true,
+        creator_subscriptions_tweet_preview_api_enabled: true,
+        responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+        responsive_web_graphql_timeline_navigation_enabled: true,
+      });
+      const ubResp = await fetch(
+        `https://api.x.com/graphql/G3KGOASz96M-Qu0nwmGXNg/UserByScreenName?variables=${encodeURIComponent(
+          ubVars
+        )}&features=${encodeURIComponent(ubFeats)}`,
+        { headers: xHeaders, signal: AbortSignal.timeout(8000) }
+      );
+      if (ubResp.ok) {
+        const ubJson = (await ubResp.json()) as {
+          data?: {
+            user?: {
+              result?: {
+                rest_id?: string;
+                legacy?: {
+                  name?: string;
+                  screen_name?: string;
+                  description?: string;
+                  followers_count?: number;
+                };
+              };
+            };
+          };
+        };
+        const uRes = ubJson.data?.user?.result;
+        if (uRes?.rest_id) {
+          userId = uRes.rest_id;
+          displayName = uRes.legacy?.name
+            ? `${uRes.legacy.name} (@${uRes.legacy.screen_name || handle})`
+            : `@${handle}`;
+          bio = uRes.legacy?.description || '';
+          followers = uRes.legacy?.followers_count || 0;
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
 
   if (!userId) return null;
 
-  let guestToken = '';
-  try {
-    const gResp = await fetch('https://api.x.com/1.1/guest/activate.json', {
-      method: 'POST',
-      headers: {
-        Authorization: X_PUBLIC_BEARER,
-        'User-Agent': DESKTOP_UA,
-      },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (gResp.ok) {
-      const gJson = (await gResp.json()) as { guest_token?: string };
-      guestToken = gJson.guest_token || '';
-    }
-  } catch {
-    // ignore
-  }
-
   const mediaItems: DetectedMediaItem[] = [];
   const seenUrls = new Set<string>();
 
-  if (guestToken) {
+  if (xHeaders) {
     const features = JSON.stringify({
       rweb_tipjar_consumption_enabled: true,
       responsive_web_graphql_exclude_directive_enabled: true,
@@ -286,11 +381,15 @@ async function resolveXChannel(handle: string, finalUrl: string): Promise<Platfo
       responsive_web_enhance_cards_enabled: false,
     });
 
+    const maxPages = hasAuthCookie ? 8 : 2;
+    const startedAt = Date.now();
     let cursor: string | undefined;
-    for (let page = 0; page < 2; page += 1) {
+
+    for (let page = 0; page < maxPages; page += 1) {
+      if (Date.now() - startedAt > 18000) break;
       const vars = JSON.stringify({
         userId,
-        count: 60,
+        count: hasAuthCookie ? 60 : 100,
         ...(cursor ? { cursor } : {}),
         includePromotedContent: false,
         withQuickPromoteEligibilityTweetFields: true,
@@ -301,11 +400,7 @@ async function resolveXChannel(handle: string, finalUrl: string): Promise<Platfo
       const gqlUrl = `https://api.x.com/graphql/V7H0Ap3_Hh2FyS75OCDO3Q/UserTweets?variables=${encodeURIComponent(vars)}&features=${encodeURIComponent(features)}`;
       try {
         const resp = await fetch(gqlUrl, {
-          headers: {
-            Authorization: X_PUBLIC_BEARER,
-            'x-guest-token': guestToken,
-            'User-Agent': DESKTOP_UA,
-          },
+          headers: xHeaders,
           signal: AbortSignal.timeout(12000),
         });
         if (!resp.ok) break;
@@ -338,12 +433,87 @@ async function resolveXChannel(handle: string, finalUrl: string): Promise<Platfo
         }
 
         let nextCursor: string | undefined;
+        let addedThisPage = 0;
+
+        const collectTweetMedia = (rawNode: XTweetResultLike | undefined) => {
+          const tweet = unwrapXTweet(rawNode);
+          const legacy = tweet?.legacy;
+          if (!legacy) return;
+
+          const targets: XTweetResultLike[] = [tweet];
+          const rtTweet = unwrapXTweet(legacy.retweeted_status_result?.result);
+          if (rtTweet?.legacy) targets.push(rtTweet);
+          const qtTweet = unwrapXTweet(tweet.quoted_status_result?.result);
+          if (qtTweet?.legacy) targets.push(qtTweet);
+
+          for (const targetTw of targets) {
+            const tLegacy = targetTw.legacy;
+            if (!tLegacy) continue;
+            const tweetId = tLegacy.id_str || targetTw.rest_id || '';
+            const cleanText = (tLegacy.full_text || '')
+              .replace(/https?:\/\/t\.co\/\S+/g, '')
+              .trim();
+            const titleBase = cleanText ? cleanText.slice(0, 64) : `Bài đăng @${handle}`;
+            const mediaList = tLegacy.extended_entities?.media || tLegacy.entities?.media || [];
+
+            mediaList.forEach((m, idx) => {
+              if (m.type === 'photo' && m.media_url_https) {
+                const { normalizedUrl } = normalizePlatformMediaUrl(m.media_url_https);
+                if (seenUrls.has(normalizedUrl)) return;
+                seenUrls.add(normalizedUrl);
+                addedThisPage += 1;
+
+                const thumbUrl = m.media_url_https.includes('?')
+                  ? m.media_url_https
+                  : `${m.media_url_https}?format=jpg&name=small`;
+                mediaItems.push({
+                  id: `x_ch_img_${tweetId || mediaItems.length}_${idx + 1}`,
+                  platform: 'x',
+                  type: 'image',
+                  url: normalizedUrl,
+                  originalUrl: m.media_url_https,
+                  previewUrl: `/api/image-proxy?url=${encodeURIComponent(thumbUrl)}&referer=${encodeURIComponent(finalUrl)}`,
+                  title: mediaList.length > 1 ? `${titleBase} (${idx + 1})` : titleBase,
+                  format: normalizedUrl.includes('format=png') ? 'png' : 'jpg',
+                  note: 'Ảnh gốc ?name=orig từ tài khoản X',
+                });
+              } else if ((m.type === 'video' || m.type === 'animated_gif') && m.video_info?.variants) {
+                const mp4s = m.video_info.variants
+                  .filter((v) => v.content_type === 'video/mp4' && v.url)
+                  .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+                const best = mp4s[0];
+                if (!best?.url || seenUrls.has(best.url)) return;
+                seenUrls.add(best.url);
+                addedThisPage += 1;
+
+                const poster = m.media_url_https
+                  ? `/api/image-proxy?url=${encodeURIComponent(m.media_url_https)}&referer=${encodeURIComponent(finalUrl)}`
+                  : '';
+                mediaItems.push({
+                  id: `x_ch_vid_${tweetId || mediaItems.length}_${idx + 1}`,
+                  platform: 'x',
+                  type: 'video',
+                  url: best.url,
+                  originalUrl: best.url,
+                  previewUrl: poster,
+                  title: `${titleBase} (Video)`,
+                  format: 'mp4',
+                  note: 'Video MP4 bitrate cao nhất từ tài khoản X',
+                });
+              }
+            });
+          }
+        };
+
         for (const entry of entries) {
           const content = entry.content as
             | {
                 cursorType?: string;
                 value?: string;
                 itemContent?: { tweet_results?: { result?: XTweetResultLike } };
+                items?: Array<{
+                  item?: { itemContent?: { tweet_results?: { result?: XTweetResultLike } } };
+                }>;
               }
             | undefined;
 
@@ -352,65 +522,16 @@ async function resolveXChannel(handle: string, finalUrl: string): Promise<Platfo
             continue;
           }
 
-          const rawRes = content?.itemContent?.tweet_results?.result;
-          const tweet = rawRes?.tweet || rawRes;
-          const legacy = tweet?.legacy;
-          if (!legacy) continue;
-
-          const tweetId = legacy.id_str || tweet?.rest_id || '';
-          const cleanText = (legacy.full_text || '')
-            .replace(/https?:\/\/t\.co\/\S+/g, '')
-            .trim();
-          const titleBase = cleanText ? cleanText.slice(0, 64) : `Bài đăng @${handle}`;
-          const mediaList = legacy.extended_entities?.media || legacy.entities?.media || [];
-
-          mediaList.forEach((m, idx) => {
-            if (m.type === 'photo' && m.media_url_https) {
-              const { normalizedUrl } = normalizePlatformMediaUrl(m.media_url_https);
-              if (seenUrls.has(normalizedUrl)) return;
-              seenUrls.add(normalizedUrl);
-
-              const thumbUrl = m.media_url_https.includes('?')
-                ? m.media_url_https
-                : `${m.media_url_https}?format=jpg&name=small`;
-              mediaItems.push({
-                id: `x_ch_img_${tweetId || mediaItems.length}_${idx + 1}`,
-                platform: 'x',
-                type: 'image',
-                url: normalizedUrl,
-                originalUrl: m.media_url_https,
-                previewUrl: `/api/image-proxy?url=${encodeURIComponent(thumbUrl)}&referer=${encodeURIComponent(finalUrl)}`,
-                title: mediaList.length > 1 ? `${titleBase} (${idx + 1})` : titleBase,
-                format: normalizedUrl.includes('format=png') ? 'png' : 'jpg',
-                note: 'Ảnh gốc ?name=orig từ tài khoản X',
-              });
-            } else if ((m.type === 'video' || m.type === 'animated_gif') && m.video_info?.variants) {
-              const mp4s = m.video_info.variants
-                .filter((v) => v.content_type === 'video/mp4' && v.url)
-                .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-              const best = mp4s[0];
-              if (!best?.url || seenUrls.has(best.url)) return;
-              seenUrls.add(best.url);
-
-              const poster = m.media_url_https
-                ? `/api/image-proxy?url=${encodeURIComponent(m.media_url_https)}&referer=${encodeURIComponent(finalUrl)}`
-                : '';
-              mediaItems.push({
-                id: `x_ch_vid_${tweetId || mediaItems.length}_${idx + 1}`,
-                platform: 'x',
-                type: 'video',
-                url: best.url,
-                originalUrl: best.url,
-                previewUrl: poster,
-                title: `${titleBase} (Video)`,
-                format: 'mp4',
-                note: 'Video MP4 bitrate cao nhất từ tài khoản X',
-              });
+          if (content?.itemContent?.tweet_results?.result) {
+            collectTweetMedia(content.itemContent.tweet_results.result);
+          } else if (Array.isArray(content?.items)) {
+            for (const sub of content.items) {
+              collectTweetMedia(sub?.item?.itemContent?.tweet_results?.result);
             }
-          });
+          }
         }
 
-        if (!nextCursor || nextCursor === cursor) break;
+        if (!nextCursor || nextCursor === cursor || addedThisPage === 0) break;
         cursor = nextCursor;
       } catch {
         break;
@@ -418,12 +539,19 @@ async function resolveXChannel(handle: string, finalUrl: string): Promise<Platfo
     }
   }
 
-  const subtitle = `${followers.toLocaleString('en-US')} người theo dõi · Phát hiện ${mediaItems.length} ảnh/video từ các bài đăng gần đây`;
+  const videoCount = mediaItems.filter((i) => i.type === 'video').length;
+  const imageCount = mediaItems.filter((i) => i.type === 'image').length;
+  const guestNotice =
+    !hasAuthCookie && !hasUserCookie
+      ? ' · Chế độ khách của X chỉ hiển thị bài ghim + ~100 bài nhiều tim nhất (thêm Cookie X trong Cài đặt để quét đủ video mới nhất)'
+      : '';
+  const subtitle = `${followers.toLocaleString('en-US')} người theo dõi · Phát hiện ${videoCount} video & ${imageCount} ảnh${guestNotice}`;
+
   return {
     title: `Kênh X: ${displayName}`,
     byline: `@${handle}`,
     siteName: 'X (Twitter)',
-    excerpt: bio || subtitle,
+    excerpt: bio ? `${bio} (${videoCount} video · ${imageCount} ảnh)` : subtitle,
     isProfileOrCollection: true,
     richArticleHtml:
       mediaItems.length > 0
@@ -1256,7 +1384,7 @@ export async function resolvePlatformChannelContent(
   if (!target) return null;
 
   if (target.platform === 'x') {
-    return resolveXChannel(target.handle, finalUrl);
+    return resolveXChannel(target.handle, finalUrl, cookie, hasUserCookie);
   }
   if (target.platform === 'youtube') {
     return resolveYouTubeChannel(target.canonicalUrl, target.subTab);

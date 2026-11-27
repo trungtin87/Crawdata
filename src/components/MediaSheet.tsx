@@ -15,6 +15,7 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { DetectedMediaItem } from '../types';
 import { apiDownloadMediaDirect, apiFetchMediaBlob, apiSaveMedia } from '../utils/apiClient';
+import { type CookieVault, resolveCookieForUrl } from '../utils/cookieStore';
 import {
   buildAutoUniqueFilename,
   slugifyFilenamePart,
@@ -26,7 +27,7 @@ import { BatchDownloadPanel } from './BatchDownloadPanel';
 interface MediaSheetProps {
   items: DetectedMediaItem[];
   pageUrl: string;
-  cookie: string;
+  cookieVault: CookieVault;
   adBlockEnabled: boolean;
   initialTab?: 'page' | 'batch';
   onClose: () => void;
@@ -37,7 +38,7 @@ interface MediaSheetProps {
 export const MediaSheet: React.FC<MediaSheetProps> = ({
   items,
   pageUrl,
-  cookie,
+  cookieVault,
   adBlockEnabled,
   initialTab = 'page',
   onClose,
@@ -105,7 +106,7 @@ export const MediaSheet: React.FC<MediaSheetProps> = ({
         type: item.type,
         quality: ytQuality,
         referer: pageUrl,
-        cookie,
+        cookie: resolveCookieForUrl(cookieVault, pageUrl || item.url),
       });
       onNotify(`Đã lưu tệp ${saved.filename || ''} vào kho Media/${item.platform}`);
       onSavedMedia();
@@ -379,7 +380,7 @@ export const MediaSheet: React.FC<MediaSheetProps> = ({
 
       {activeTab === 'batch' ? (
         <BatchDownloadPanel
-          cookie={cookie}
+          cookieVault={cookieVault}
           adBlockEnabled={adBlockEnabled}
           onSavedMedia={onSavedMedia}
           onNotify={onNotify}

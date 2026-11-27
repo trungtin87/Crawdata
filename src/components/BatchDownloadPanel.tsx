@@ -25,6 +25,7 @@ import {
   parseBatchUrlsFromText,
   pickHighestResMediaItems,
 } from '../utils/batchDownloader';
+import { type CookieVault, resolveCookieForUrl } from '../utils/cookieStore';
 import {
   buildAutoUniqueFilename,
   triggerBrowserBlobDownload,
@@ -32,14 +33,14 @@ import {
 import { detectRuntimeMode } from '../utils/staticBrowserEngine';
 
 interface BatchDownloadPanelProps {
-  cookie: string;
+  cookieVault: CookieVault;
   adBlockEnabled: boolean;
   onSavedMedia: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
 export const BatchDownloadPanel: React.FC<BatchDownloadPanelProps> = ({
-  cookie,
+  cookieVault,
   adBlockEnabled,
   onSavedMedia,
   onNotify,
@@ -59,7 +60,7 @@ export const BatchDownloadPanel: React.FC<BatchDownloadPanelProps> = ({
   const runTokenRef = useRef(0);
   const saveToVaultRef = useRef(saveToVaultAlso);
   const extractScopeRef = useRef(extractScope);
-  const cookieRef = useRef(cookie);
+  const cookieVaultRef = useRef(cookieVault);
   const adBlockRef = useRef(adBlockEnabled);
 
   useEffect(() => {
@@ -71,8 +72,8 @@ export const BatchDownloadPanel: React.FC<BatchDownloadPanelProps> = ({
   }, [extractScope]);
 
   useEffect(() => {
-    cookieRef.current = cookie;
-  }, [cookie]);
+    cookieVaultRef.current = cookieVault;
+  }, [cookieVault]);
 
   useEffect(() => {
     adBlockRef.current = adBlockEnabled;
@@ -117,9 +118,10 @@ export const BatchDownloadPanel: React.FC<BatchDownloadPanelProps> = ({
     });
 
     try {
+      const matchedCookie = resolveCookieForUrl(cookieVaultRef.current, item.url);
       const page = await apiBrowsePage({
         queryOrUrl: item.url,
-        cookie: cookieRef.current,
+        cookie: matchedCookie,
         adBlockEnabled: adBlockRef.current,
       });
 
@@ -184,7 +186,7 @@ export const BatchDownloadPanel: React.FC<BatchDownloadPanelProps> = ({
               type: media.type,
               quality: 'highest',
               referer: page.url,
-              cookie: cookieRef.current,
+              cookie: resolveCookieForUrl(cookieVaultRef.current, page.url),
             });
             onSavedMedia();
           } catch {

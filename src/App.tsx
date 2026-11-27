@@ -14,6 +14,13 @@ import {
   apiSaveClip,
   apiSearchWeb,
 } from './utils/apiClient';
+import {
+  type CookieVault,
+  hasAnyCookie,
+  loadCookieVault,
+  resolveCookieForUrl,
+  saveCookieVault,
+} from './utils/cookieStore';
 import { translateHtmlDocument } from './utils/domTranslator';
 import {
   clearGoogleTranslateCookie,
@@ -110,10 +117,15 @@ export default function App() {
   const [clips, setClips] = useState<ClipMetadata[]>([]);
   const [savedMedia, setSavedMedia] = useState<SavedMediaRecord[]>([]);
 
-  const [cookie, setCookie] = useState('');
+  const [cookieVault, setCookieVault] = useState<CookieVault>(() => loadCookieVault());
   const [adBlockEnabled, setAdBlockEnabled] = useState(true);
   const [darkMode, setDarkMode] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  const handleCookieVaultChange = useCallback((next: CookieVault) => {
+    setCookieVault(next);
+    saveCookieVault(next);
+  }, []);
 
   const notify = useCallback((text: string, isError = false, folderName?: string) => {
     const id = Date.now();
@@ -296,7 +308,8 @@ export default function App() {
       setUrlInput(trimmed);
 
       try {
-        const data = await apiBrowsePage({ queryOrUrl: trimmed, cookie, adBlockEnabled });
+        const matchedCookie = resolveCookieForUrl(cookieVault, trimmed);
+        const data = await apiBrowsePage({ queryOrUrl: trimmed, cookie: matchedCookie, adBlockEnabled });
 
         setPage(data);
         setUrlInput(data.url);
@@ -343,7 +356,7 @@ export default function App() {
         setIsLoadingPage(false);
       }
     },
-    [cookie, adBlockEnabled, performSearch, resetTranslationState, searchState.active]
+    [cookieVault, adBlockEnabled, performSearch, resetTranslationState, searchState.active]
   );
 
   const handleGoBack = useCallback(() => {
@@ -533,7 +546,7 @@ export default function App() {
         html: liveHtml,
         translated: isTranslated,
         targetLang,
-        cookie,
+        cookie: resolveCookieForUrl(cookieVault, page.url),
       });
       await refreshLibrary();
       const failNote =
@@ -738,7 +751,7 @@ export default function App() {
           activeSheet={activeSheet}
           onToggleSheet={handleToggleSheet}
           savedCount={clips.length}
-          hasCookie={Boolean(cookie.trim())}
+          hasCookie={hasAnyCookie(cookieVault)}
           canGoBack={canGoBack}
           onGoBack={handleGoBack}
           backLabel={previousEntryIsSearch ? 'Quay lại kết quả tìm kiếm' : 'Quay lại'}
@@ -756,7 +769,7 @@ export default function App() {
             <MediaSheet
               items={page?.mediaItems || []}
               pageUrl={page?.url || ''}
-              cookie={cookie}
+              cookieVault={cookieVault}
               adBlockEnabled={adBlockEnabled}
               initialTab={mediaSheetTab}
               onClose={() => setActiveSheet('none')}
@@ -776,8 +789,8 @@ export default function App() {
           )}
           {activeSheet === 'session' && (
             <SessionSettingsSheet
-              cookie={cookie}
-              onCookieChange={setCookie}
+              cookieVault={cookieVault}
+              onCookieVaultChange={handleCookieVaultChange}
               targetLang={targetLang}
               onTargetLangChange={handleTargetLangChange}
               darkMode={darkMode}
@@ -785,6 +798,7 @@ export default function App() {
               adBlockEnabled={adBlockEnabled}
               onToggleAdBlock={() => setAdBlockEnabled((a) => !a)}
               onClose={() => setActiveSheet('none')}
+              onNotify={(m, err) => notify(m, err)}
             />
           )}
         </aside>
@@ -813,7 +827,7 @@ export default function App() {
                 <MediaSheet
                   items={page?.mediaItems || []}
                   pageUrl={page?.url || ''}
-                  cookie={cookie}
+                  cookieVault={cookieVault}
                   adBlockEnabled={adBlockEnabled}
                   initialTab={mediaSheetTab}
                   onClose={() => setActiveSheet('none')}
@@ -833,8 +847,8 @@ export default function App() {
               )}
               {activeSheet === 'session' && (
                 <SessionSettingsSheet
-                  cookie={cookie}
-                  onCookieChange={setCookie}
+                  cookieVault={cookieVault}
+                  onCookieVaultChange={handleCookieVaultChange}
                   targetLang={targetLang}
                   onTargetLangChange={handleTargetLangChange}
                   darkMode={darkMode}
@@ -842,6 +856,7 @@ export default function App() {
                   adBlockEnabled={adBlockEnabled}
                   onToggleAdBlock={() => setAdBlockEnabled((a) => !a)}
                   onClose={() => setActiveSheet('none')}
+                  onNotify={(m, err) => notify(m, err)}
                 />
               )}
             </motion.div>
