@@ -149,6 +149,19 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function sanitizeServerCookieHeader(raw?: string): string {
+  if (!raw) return '';
+  return raw.replace(/[\r\n\0]+/g, ' ').trim();
+}
+
+function stripSurroundingQuotes(val: string): string {
+  const t = val.trim();
+  if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) {
+    return t.slice(1, -1);
+  }
+  return t;
+}
+
 function buildGalleryHtml(params: {
   heading: string;
   subtitle: string;
@@ -219,8 +232,11 @@ async function resolveXChannel(
   let bio = '';
   let followers = 0;
 
-  const ct0 = cookie?.match(/ct0=([^;\s]+)/i)?.[1] || '';
-  const authToken = cookie?.match(/auth_token=([^;\s]+)/i)?.[1] || '';
+  const cleanCookie = sanitizeServerCookieHeader(cookie);
+  const rawCt0 = cleanCookie.match(/(?:^|;\s*)ct0=([^;]+)/i)?.[1] || '';
+  const rawAuthToken = cleanCookie.match(/(?:^|;\s*)auth_token=([^;]+)/i)?.[1] || '';
+  const ct0 = stripSurroundingQuotes(rawCt0);
+  const authToken = stripSurroundingQuotes(rawAuthToken);
   const hasAuthCookie = Boolean(authToken && ct0);
 
   let guestToken = '';
@@ -233,7 +249,7 @@ async function resolveXChannel(
           Authorization: X_PUBLIC_BEARER,
           'User-Agent': DESKTOP_UA,
         },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(5000),
       });
       if (gResp.ok) {
         const gJson = (await gResp.json()) as { guest_token?: string };
@@ -245,17 +261,16 @@ async function resolveXChannel(
     return guestToken;
   };
 
-  const buildXHeaders = async (): Promise<Record<string, string> | null> => {
-    if (hasAuthCookie && cookie) {
-      return {
-        Authorization: X_PUBLIC_BEARER,
-        Cookie: cookie,
-        'x-csrf-token': ct0,
-        'x-twitter-auth-type': 'OAuth2Session',
-        'x-twitter-active-user': 'yes',
-        'User-Agent': DESKTOP_UA,
-      };
-    }
+  const buildAuthHeaders = (): Record<string, string> => ({
+    Authorization: X_PUBLIC_BEARER,
+    Cookie: cleanCookie,
+    'x-csrf-token': ct0,
+    'x-twitter-auth-type': 'OAuth2Session',
+    'x-twitter-active-user': 'yes',
+    'User-Agent': DESKTOP_UA,
+  });
+
+  const buildGuestHeaders = async (): Promise<Record<string, string> | null> => {
     const gt = await ensureGuestToken();
     if (!gt) return null;
     return {
@@ -265,83 +280,115 @@ async function resolveXChannel(
     };
   };
 
-  try {
-    const fxResp = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(handle)}`, {
-      headers: { 'User-Agent': 'LocalClipBrowser/1.0' },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (fxResp.ok) {
-      const fxData = (await fxResp.json()) as {
-        code?: number;
-        user?: {
-          id?: string;
-          name?: string;
-          screen_name?: string;
-          description?: string;
-          followers?: number;
-        };
-      };
-      if (fxData.user?.id) {
-        userId = fxData.user.id;
-        displayName = fxData.user.name
-          ? `${fxData.user.name} (@${fxData.user.screen_name || handle})`
-          : `@${handle}`;
-        bio = fxData.user.description || '';
-        followers = fxData.user.followers || 0;
+  // Run fxtwitter lookup (fast 2.5s cap) in parallel with guest token activation when needed
+  const [fxResult, initialGuestHeaders] = await Promise.all([
+    (async () => {
+      try {
+        const fxResp = await fetch(`https://api.fxtwitter.com/${encodeURIComponent(handle)}`, {
+          headers: { 'User-Agent': 'LocalClipBrowser/1.0' },
+          signal: AbortSignal.timeout(2500),
+        });
+        if (fxResp.ok) {
+          return (await fxResp.json()) as {
+            code?: number;
+            user?: {
+              id?: string;
+              name?: string;
+              screen_name?: string;
+              description?: string;
+              followers?: number;
+            };
+          };
+        }
+      } catch {
+        // fallback to GraphQL UserByScreenName
       }
-    }
-  } catch {
-    // fallback to X GraphQL UserByScreenName
+      return null;
+    })(),
+    hasAuthCookie ? Promise.resolve(null) : buildGuestHeaders(),
+  ]);
+
+  if (fxResult?.user?.id) {
+    userId = fxResult.user.id;
+    displayName = fxResult.user.name
+      ? `${fxResult.user.name} (@${fxResult.user.screen_name || handle})`
+      : `@${handle}`;
+    bio = fxResult.user.description || '';
+    followers = fxResult.user.followers || 0;
   }
 
-  const xHeaders = await buildXHeaders();
-  if (!userId && xHeaders) {
-    try {
-      const ubVars = JSON.stringify({ screen_name: handle, withSafetyModeUserFields: true });
-      const ubFeats = JSON.stringify({
-        hidden_profile_subscriptions_enabled: true,
-        rweb_tipjar_consumption_enabled: true,
-        responsive_web_graphql_exclude_directive_enabled: true,
-        verified_phone_label_enabled: false,
-        subscriptions_verification_info_is_identity_verified_enabled: true,
-        subscriptions_verification_info_verified_since_enabled: true,
-        highlights_tweets_tab_ui_enabled: true,
-        responsive_web_twitter_article_notes_tab_enabled: true,
-        subscriptions_feature_can_gift_premium: true,
-        creator_subscriptions_tweet_preview_api_enabled: true,
-        responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
-        responsive_web_graphql_timeline_navigation_enabled: true,
-      });
-      const ubResp = await fetch(
-        `https://api.x.com/graphql/G3KGOASz96M-Qu0nwmGXNg/UserByScreenName?variables=${encodeURIComponent(
-          ubVars
-        )}&features=${encodeURIComponent(ubFeats)}`,
-        { headers: xHeaders, signal: AbortSignal.timeout(8000) }
-      );
-      if (ubResp.ok) {
-        const ubJson = (await ubResp.json()) as {
-          data?: {
-            user?: {
-              result?: {
-                rest_id?: string;
-                legacy?: {
-                  name?: string;
-                  screen_name?: string;
-                  description?: string;
-                  followers_count?: number;
-                };
-              };
+  let activeHeaders: Record<string, string> | null = hasAuthCookie
+    ? buildAuthHeaders()
+    : initialGuestHeaders;
+  let usingAuth = hasAuthCookie;
+  let authDiagnosticNote =
+    hasUserCookie && !hasAuthCookie
+      ? ' · Cookie X thiếu auth_token hoặc ct0 (đang tạm quét ở chế độ khách)'
+      : '';
+
+  const lookupUserByScreenName = async (hdrs: Record<string, string>) => {
+    const ubVars = JSON.stringify({ screen_name: handle, withSafetyModeUserFields: true });
+    const ubFeats = JSON.stringify({
+      hidden_profile_subscriptions_enabled: true,
+      rweb_tipjar_consumption_enabled: true,
+      responsive_web_graphql_exclude_directive_enabled: true,
+      verified_phone_label_enabled: false,
+      subscriptions_verification_info_is_identity_verified_enabled: true,
+      subscriptions_verification_info_verified_since_enabled: true,
+      highlights_tweets_tab_ui_enabled: true,
+      responsive_web_twitter_article_notes_tab_enabled: true,
+      subscriptions_feature_can_gift_premium: true,
+      creator_subscriptions_tweet_preview_api_enabled: true,
+      responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+      responsive_web_graphql_timeline_navigation_enabled: true,
+    });
+    const ubResp = await fetch(
+      `https://api.x.com/graphql/G3KGOASz96M-Qu0nwmGXNg/UserByScreenName?variables=${encodeURIComponent(
+        ubVars
+      )}&features=${encodeURIComponent(ubFeats)}`,
+      { headers: hdrs, signal: AbortSignal.timeout(6500) }
+    );
+    if (!ubResp.ok) {
+      return { ok: false as const, status: ubResp.status };
+    }
+    const ubJson = (await ubResp.json()) as {
+      data?: {
+        user?: {
+          result?: {
+            rest_id?: string;
+            legacy?: {
+              name?: string;
+              screen_name?: string;
+              description?: string;
+              followers_count?: number;
             };
           };
         };
-        const uRes = ubJson.data?.user?.result;
-        if (uRes?.rest_id) {
-          userId = uRes.rest_id;
-          displayName = uRes.legacy?.name
-            ? `${uRes.legacy.name} (@${uRes.legacy.screen_name || handle})`
-            : `@${handle}`;
-          bio = uRes.legacy?.description || '';
-          followers = uRes.legacy?.followers_count || 0;
+      };
+    };
+    const uRes = ubJson.data?.user?.result;
+    if (uRes?.rest_id) {
+      userId = uRes.rest_id;
+      displayName = uRes.legacy?.name
+        ? `${uRes.legacy.name} (@${uRes.legacy.screen_name || handle})`
+        : `@${handle}`;
+      bio = uRes.legacy?.description || '';
+      followers = uRes.legacy?.followers_count || 0;
+      return { ok: true as const };
+    }
+    return { ok: false as const, status: 200 };
+  };
+
+  if (!userId && activeHeaders) {
+    try {
+      const r = await lookupUserByScreenName(activeHeaders);
+      if (!r.ok && usingAuth) {
+        const guestHdrs = await buildGuestHeaders();
+        if (guestHdrs) {
+          usingAuth = false;
+          activeHeaders = guestHdrs;
+          authDiagnosticNote = ` · Cookie X không xác thực được (HTTP ${r.status} — auth_token/ct0 hết hạn hoặc sai), đang tạm quét ở chế độ khách`;
+          await lookupUserByScreenName(guestHdrs);
         }
       }
     } catch {
@@ -354,7 +401,10 @@ async function resolveXChannel(
   const mediaItems: DetectedMediaItem[] = [];
   const seenUrls = new Set<string>();
 
-  if (xHeaders) {
+  const crawlTweetsWithHeaders = async (
+    hdrs: Record<string, string>,
+    isAuthPass: boolean
+  ): Promise<{ failedStatus: number | null }> => {
     const features = JSON.stringify({
       rweb_tipjar_consumption_enabled: true,
       responsive_web_graphql_exclude_directive_enabled: true,
@@ -381,15 +431,15 @@ async function resolveXChannel(
       responsive_web_enhance_cards_enabled: false,
     });
 
-    const maxPages = hasAuthCookie ? 8 : 2;
+    const maxPages = isAuthPass ? 8 : 2;
     const startedAt = Date.now();
     let cursor: string | undefined;
 
     for (let page = 0; page < maxPages; page += 1) {
-      if (Date.now() - startedAt > 18000) break;
+      if (Date.now() - startedAt > 14000) break;
       const vars = JSON.stringify({
         userId,
-        count: hasAuthCookie ? 60 : 100,
+        count: isAuthPass ? 60 : 100,
         ...(cursor ? { cursor } : {}),
         includePromotedContent: false,
         withQuickPromoteEligibilityTweetFields: true,
@@ -400,11 +450,14 @@ async function resolveXChannel(
       const gqlUrl = `https://api.x.com/graphql/V7H0Ap3_Hh2FyS75OCDO3Q/UserTweets?variables=${encodeURIComponent(vars)}&features=${encodeURIComponent(features)}`;
       try {
         const resp = await fetch(gqlUrl, {
-          headers: xHeaders,
-          signal: AbortSignal.timeout(12000),
+          headers: hdrs,
+          signal: AbortSignal.timeout(9000),
         });
-        if (!resp.ok) break;
+        if (!resp.ok) {
+          return { failedStatus: page === 0 ? resp.status : null };
+        }
         const json = (await resp.json()) as {
+          errors?: Array<{ message?: string; code?: number }>;
           data?: {
             user?: {
               result?: {
@@ -423,6 +476,10 @@ async function resolveXChannel(
         };
 
         const instructions = json.data?.user?.result?.timeline_v2?.timeline?.instructions || [];
+        if (page === 0 && instructions.length === 0 && json.errors?.length) {
+          return { failedStatus: 403 };
+        }
+
         const entries: Array<{ entryId?: string; content?: Record<string, unknown> }> = [];
         for (const inst of instructions) {
           if (inst.type === 'TimelineAddEntries' && Array.isArray(inst.entries)) {
@@ -537,15 +594,31 @@ async function resolveXChannel(
         break;
       }
     }
+
+    return { failedStatus: null };
+  };
+
+  if (activeHeaders) {
+    const firstPass = await crawlTweetsWithHeaders(activeHeaders, usingAuth);
+    if (usingAuth && (firstPass.failedStatus !== null || mediaItems.length === 0)) {
+      const guestHdrs = await buildGuestHeaders();
+      if (guestHdrs) {
+        usingAuth = false;
+        authDiagnosticNote = firstPass.failedStatus
+          ? ` · Cookie X bị từ chối (HTTP ${firstPass.failedStatus} — auth_token/ct0 hết hạn hoặc không hợp lệ), đang hiển thị chế độ khách`
+          : ' · Cookie X không trả về bài mới, đã tự bổ sung từ chế độ khách';
+        await crawlTweetsWithHeaders(guestHdrs, false);
+      }
+    }
   }
 
   const videoCount = mediaItems.filter((i) => i.type === 'video').length;
   const imageCount = mediaItems.filter((i) => i.type === 'image').length;
-  const guestNotice =
-    !hasAuthCookie && !hasUserCookie
-      ? ' · Chế độ khách của X chỉ hiển thị bài ghim + ~100 bài nhiều tim nhất (thêm Cookie X trong Cài đặt để quét đủ video mới nhất)'
-      : '';
-  const subtitle = `${followers.toLocaleString('en-US')} người theo dõi · Phát hiện ${videoCount} video & ${imageCount} ảnh${guestNotice}`;
+  const authStatusText = usingAuth
+    ? ' · Đã xác thực bằng Cookie X'
+    : authDiagnosticNote ||
+      ' · Chế độ khách của X chỉ hiển thị bài ghim + ~100 bài nhiều tim nhất (thêm Cookie X trong Cài đặt để quét đủ video mới nhất)';
+  const subtitle = `${followers.toLocaleString('en-US')} người theo dõi · Phát hiện ${videoCount} video & ${imageCount} ảnh${authStatusText}`;
 
   return {
     title: `Kênh X: ${displayName}`,
@@ -556,7 +629,7 @@ async function resolveXChannel(
     richArticleHtml:
       mediaItems.length > 0
         ? buildGalleryHtml({ heading: displayName, subtitle, items: mediaItems, pageUrl: finalUrl })
-        : `<article><p><strong>${escapeHtml(displayName)}</strong></p><p>${escapeHtml(bio)}</p><p>Không trích xuất được bài đăng media công khai từ tài khoản này ở chế độ khách.</p></article>`,
+        : `<article><p><strong>${escapeHtml(displayName)}</strong></p><p>${escapeHtml(bio)}</p><p>Không trích xuất được bài đăng media công khai từ tài khoản này${authDiagnosticNote || ' ở chế độ khách'}.</p></article>`,
     richMediaItems: mediaItems,
   };
 }
@@ -1126,9 +1199,10 @@ async function fetchPinterestPaginatedPins(params: {
   paginationMeta: PinterestPaginationMeta;
   initialCookie?: string;
   existingPinIds: Set<string>;
-}): Promise<PinterestPinLike[]> {
+}): Promise<{ pins: PinterestPinLike[]; rejectedStatus?: number }> {
   const collected: PinterestPinLike[] = [];
-  let cookieHeader = params.initialCookie || '';
+  let cookieHeader = sanitizeServerCookieHeader(params.initialCookie);
+  let rejectedStatus: number | undefined;
 
   // Ensure csrftoken exists so /resource/*/get/ does not return 403/400
   if (!/csrftoken=([^;\s]+)/i.test(cookieHeader)) {
@@ -1138,7 +1212,7 @@ async function fetchPinterestPaginatedPins(params: {
           'User-Agent': DESKTOP_UA,
           ...(cookieHeader ? { Cookie: cookieHeader } : {}),
         },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(4500),
       });
       const setCookies = seedResp.headers.getSetCookie?.() || [];
       const pairs = setCookies.map((c) => c.split(';')[0]?.trim()).filter(Boolean);
@@ -1150,7 +1224,7 @@ async function fetchPinterestPaginatedPins(params: {
     }
   }
 
-  const csrfToken = cookieHeader.match(/csrftoken=([^;\s]+)/i)?.[1] || '';
+  const csrfToken = stripSurroundingQuotes(cookieHeader.match(/csrftoken=([^;\s]+)/i)?.[1] || '');
   const sourcePath = (() => {
     try {
       return new URL(params.finalUrl).pathname || '/';
@@ -1163,7 +1237,7 @@ async function fetchPinterestPaginatedPins(params: {
   let bookmark: string | undefined = params.paginationMeta.nextBookmark;
   const startedAt = Date.now();
   const MAX_PAGES = 16;
-  const MAX_DURATION_MS = 18000;
+  const MAX_DURATION_MS = 12000;
 
   for (let page = 0; page < MAX_PAGES; page += 1) {
     if (!bookmark || bookmark === '-end-') break;
@@ -1192,10 +1266,15 @@ async function fetchPinterestPaginatedPins(params: {
           ...(cookieHeader ? { Cookie: cookieHeader } : {}),
           ...(csrfToken ? { 'X-CSRFToken': csrfToken } : {}),
         },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(6000),
       });
 
-      if (!resp.ok) break;
+      if (!resp.ok) {
+        if (resp.status === 401 || resp.status === 403) {
+          rejectedStatus = resp.status;
+        }
+        break;
+      }
       const json = (await resp.json()) as {
         resource?: { options?: { bookmarks?: string[] } };
         resource_response?: {
@@ -1230,7 +1309,7 @@ async function fetchPinterestPaginatedPins(params: {
     }
   }
 
-  return collected;
+  return { pins: collected, rejectedStatus };
 }
 
 async function resolvePinterestChannel(
@@ -1241,6 +1320,11 @@ async function resolvePinterestChannel(
   cookie?: string,
   hasUserCookie = false
 ): Promise<PlatformRichOverride | null> {
+  const cleanCookie = sanitizeServerCookieHeader(cookie);
+  const hasPinterestSessionCookie =
+    hasUserCookie &&
+    (/(?:^|;\s*)_pinterest_sess=[^;\s]+/i.test(cleanCookie) ||
+      /(?:^|;\s*)_auth=(?!0(?:;|$))[^;\s]+/i.test(cleanCookie));
   const parsedPws = extractPinsFromPwsJson(rawHtml);
   const { profileName, totalPinCount, paginationMeta } = parsedPws;
   const allPins: PinterestPinLike[] = [...parsedPws.pins];
@@ -1250,15 +1334,17 @@ async function resolvePinterestChannel(
     if (pin.id) seenPinIds.add(String(pin.id));
   }
 
+  let rejectedStatus: number | undefined;
   if (paginationMeta?.nextBookmark) {
-    const morePins = await fetchPinterestPaginatedPins({
+    const paged = await fetchPinterestPaginatedPins({
       finalUrl,
       boardSlug,
       paginationMeta,
-      initialCookie: cookie,
+      initialCookie: cleanCookie,
       existingPinIds: seenPinIds,
     });
-    allPins.push(...morePins);
+    allPins.push(...paged.pins);
+    rejectedStatus = paged.rejectedStatus;
   }
 
   const mediaItems: DetectedMediaItem[] = [];
@@ -1352,12 +1438,24 @@ async function resolvePinterestChannel(
   const label = boardSlug
     ? `${profileName || username} / ${boardSlug}`
     : profileName || `@${username}`;
+  const pinCookieNote =
+    hasUserCookie && !hasPinterestSessionCookie
+      ? ' · Cookie thiếu khóa _pinterest_sess (HttpOnly) nên Pinterest vẫn chạy ở chế độ khách'
+      : rejectedStatus
+        ? ` · Cookie Pinterest bị từ chối (HTTP ${rejectedStatus} — phiên hết hạn), đang chạy chế độ khách`
+        : hasUserCookie && totalPinCount && totalPinCount > 350 && mediaItems.length <= 340
+          ? ' · Pinterest vẫn giới hạn ~325 ghim (kiểm tra lại _pinterest_sess còn hạn đăng nhập)'
+          : '';
+  const isAuthPinterest = hasUserCookie && hasPinterestSessionCookie && !rejectedStatus && !pinCookieNote;
   const subtitle =
     totalPinCount && totalPinCount > mediaItems.length
-      ? hasUserCookie
-        ? `Đã tải ${mediaItems.length}/${totalPinCount.toLocaleString('vi-VN')} ghim · Ảnh/video gốc Pinterest`
-        : `Đã tải ${mediaItems.length}/${totalPinCount.toLocaleString('vi-VN')} ghim · Pinterest giới hạn chế độ khách tối đa ~325 ghim (thêm Cookie Pinterest trong Cài đặt để quét nhiều hơn)`
-      : `Phát hiện ${mediaItems.length} ảnh/video gốc từ Pinterest`;
+      ? isAuthPinterest
+        ? `Đã tải ${mediaItems.length}/${totalPinCount.toLocaleString('vi-VN')} ghim · Đã xác thực Cookie Pinterest`
+        : `Đã tải ${mediaItems.length}/${totalPinCount.toLocaleString('vi-VN')} ghim${
+            pinCookieNote ||
+            ' · Pinterest giới hạn chế độ khách tối đa ~325 ghim (thêm Cookie Pinterest trong Cài đặt để quét nhiều hơn)'
+          }`
+      : `Phát hiện ${mediaItems.length} ảnh/video gốc từ Pinterest${pinCookieNote}`;
 
   return {
     title: `Pinterest: ${label}`,

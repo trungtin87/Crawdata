@@ -31,7 +31,7 @@ export async function apiBrowsePage(params: {
 }): Promise<BrowseResult> {
   const mode = await detectRuntimeMode();
   if (mode === 'static') {
-    return staticBrowseUrl(params.queryOrUrl, params.adBlockEnabled);
+    return staticBrowseUrl(params.queryOrUrl, params.adBlockEnabled, Boolean(params.cookie?.trim()));
   }
   const resp = await fetch('/api/browse', {
     method: 'POST',
@@ -246,7 +246,7 @@ export async function apiFetchMediaBlob(params: {
       `https://api.allorigins.win/raw?url=${encodeURIComponent(params.url)}`,
     ]) {
       try {
-        const resp = await fetch(candidate);
+        const resp = await fetch(candidate, { signal: AbortSignal.timeout(7500) });
         if (!resp.ok) continue;
         const b = await resp.blob();
         if (b.size > 0 && !b.type.includes('text/html')) {

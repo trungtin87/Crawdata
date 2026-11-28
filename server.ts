@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -26,6 +27,7 @@ import {
   scanDocumentMedia,
 } from './server/platformMedia.ts';
 import {
+  canSkipHtmlPrefetch,
   resolvePlatformRichContent,
   resolveShortUrlChain,
 } from './server/platformResolvers.ts';
@@ -218,8 +220,37 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
+  const webProxySessions = new Map<string, { cookie: string; expiresAt: number }>();
+
+  const pruneWebProxySessions = () => {
+    const now = Date.now();
+    for (const [k, v] of webProxySessions.entries()) {
+      if (v.expiresAt <= now) webProxySessions.delete(k);
+    }
+    while (webProxySessions.size > 200) {
+      const oldest = webProxySessions.keys().next().value;
+      if (!oldest) break;
+      webProxySessions.delete(oldest);
+    }
+  };
+
   app.get('/api/health', (_req, res) => {
     return res.json({ ok: true, mode: 'server' });
+  });
+
+  app.post('/api/web-proxy/session', (req, res) => {
+    const rawCookie = typeof req.body?.cookie === 'string' ? req.body.cookie : '';
+    const cleanCookie = rawCookie.replace(/[\r\n\0]+/g, ' ').trim().slice(0, 16384);
+    if (!cleanCookie) {
+      return res.json({ sid: '' });
+    }
+    pruneWebProxySessions();
+    const sid = crypto.randomBytes(24).toString('hex');
+    webProxySessions.set(sid, {
+      cookie: cleanCookie,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    return res.json({ sid });
   });
 
   // 0. Built-in Google Suggest Autocomplete
@@ -310,7 +341,39 @@ async function startServer() {
       const adBlockEnabled = req.body?.adBlockEnabled !== false;
 
       const targetUrl = normalizeInputToUrl(queryOrUrl);
-      const resolved = await resolveShortUrlChain(targetUrl, cookie);
+      const cleanCookie = cookie.replace(/[\r\n\0]+/g, ' ').trim();
+
+      // Fast path: skip slow/blocked HTML SPA pre-fetch for canonical X/TikTok/YouTube URLs handled via APIs
+      if (canSkipHtmlPrefetch(targetUrl)) {
+        const validated = await validateExternalUrl(targetUrl);
+        const fastUrl = validated.toString();
+        const fastPlatform = detectPlatform(fastUrl);
+        const fastRich = await resolvePlatformRichContent(
+          fastUrl,
+          '',
+          fastPlatform,
+          cleanCookie,
+          Boolean(cleanCookie)
+        );
+        if (fastRich.richArticleHtml || fastRich.richMediaItems.length > 0) {
+          return res.json({
+            url: fastUrl,
+            platform: fastPlatform,
+            title: fastRich.title || new URL(fastUrl).hostname,
+            byline: fastRich.byline || '',
+            siteName: fastRich.siteName || new URL(fastUrl).hostname,
+            excerpt: fastRich.excerpt || '',
+            articleHtml: fastRich.richArticleHtml || '',
+            pageHtml: fastRich.richArticleHtml || '',
+            mediaItems: fastRich.richMediaItems,
+            isProfileOrCollection: Boolean(fastRich.isProfileOrCollection),
+            adsBlockedCount: 0,
+            fetchedAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      const resolved = await resolveShortUrlChain(targetUrl, cleanCookie);
       const finalUrl = resolved.finalUrl;
       const platform = detectPlatform(finalUrl);
       const resolvedCt = (resolved.contentType || '').toLowerCase();
@@ -500,21 +563,27 @@ async function startServer() {
     }
   });
 
-  // 1b. Safe Web Frame Proxy (bypasses X-Frame-Options & strips ads for Web gốc tab)
+  // 1b. Safe Web Frame Proxy (bypasses X-Frame-Options & strips ads + uses ephemeral session cookie for Web gốc tab)
   app.get('/api/web-proxy', async (req, res) => {
+    const escapeBasicHtml = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     try {
       const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
       const adblockParam = req.query.adblock !== '0';
+      const sid = typeof req.query.sid === 'string' ? req.query.sid.trim() : '';
+      const sessionEntry = sid ? webProxySessions.get(sid) : undefined;
+      const activeCookie =
+        sessionEntry && sessionEntry.expiresAt > Date.now() ? sessionEntry.cookie : undefined;
       const parsed = await validateExternalUrl(rawUrl);
 
-      const resolved = await resolveShortUrlChain(parsed.toString());
+      const resolved = await resolveShortUrlChain(parsed.toString(), activeCookie);
       const finalUrl = resolved.finalUrl;
       if (!resolved.html) {
         return res
           .status(200)
           .type('html')
           .send(
-            `<!doctype html><html lang="vi"><body style="font-family:sans-serif;padding:24px;color:#334155"><p>Trang này không trả về nội dung HTML trực tiếp. Hãy dùng tab <strong>Trình duyệt</strong> hoặc bấm <a href="${finalUrl}" target="_blank" rel="noopener noreferrer">Mở ngoài</a>.</p></body></html>`
+            `<!doctype html><html lang="vi"><body style="font-family:sans-serif;padding:24px;color:#334155"><p>Trang này không trả về nội dung HTML trực tiếp. Hãy dùng tab <strong>Trình duyệt</strong> hoặc bấm <a href="${escapeBasicHtml(finalUrl)}" target="_blank" rel="noopener noreferrer">Mở ngoài</a>.</p></body></html>`
           );
       }
 
@@ -547,6 +616,7 @@ async function startServer() {
       });
 
       const adFlag = adblockParam ? '1' : '0';
+      const sidSuffix = sid && activeCookie ? `&sid=${encodeURIComponent(sid)}` : '';
       doc.querySelectorAll('a[href]').forEach((a) => {
         const href = a.getAttribute('href');
         if (!href || href.startsWith('#')) return;
@@ -555,7 +625,7 @@ async function startServer() {
           if (abs.startsWith('http://') || abs.startsWith('https://')) {
             a.setAttribute(
               'href',
-              `/api/web-proxy?url=${encodeURIComponent(abs)}&adblock=${adFlag}`
+              `/api/web-proxy?url=${encodeURIComponent(abs)}&adblock=${adFlag}${sidSuffix}`
             );
             a.removeAttribute('target');
           }
@@ -602,7 +672,7 @@ async function startServer() {
         .status(200)
         .type('html')
         .send(
-          `<!doctype html><html lang="vi"><body style="font-family:sans-serif;padding:24px;color:#b91c1c"><p>${msg}</p></body></html>`
+          `<!doctype html><html lang="vi"><body style="font-family:sans-serif;padding:24px;color:#b91c1c"><p>${escapeBasicHtml(msg)}</p></body></html>`
         );
     }
   });
@@ -616,7 +686,7 @@ async function startServer() {
       const parsed = await validateExternalUrl(rawUrl);
 
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000);
+      const timer = setTimeout(() => controller.abort(), 8000);
       const headers: Record<string, string> = {
         'User-Agent':
           'Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',

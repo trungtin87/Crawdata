@@ -23,6 +23,7 @@ interface BrowserViewportProps {
   isLoading: boolean;
   error: string | null;
   adBlockEnabled: boolean;
+  activeCookie?: string;
   viewMode: 'web' | 'live' | 'reader';
   onViewModeChange: (mode: 'web' | 'live' | 'reader') => void;
   isTranslated: boolean;
@@ -88,6 +89,7 @@ export const BrowserViewport: React.FC<BrowserViewportProps> = ({
   isLoading,
   error,
   adBlockEnabled,
+  activeCookie = '',
   viewMode,
   onViewModeChange,
   isTranslated,
@@ -114,10 +116,56 @@ export const BrowserViewport: React.FC<BrowserViewportProps> = ({
 }) => {
   const [homeQuery, setHomeQuery] = useState('');
   const [isStaticMode, setIsStaticMode] = useState(false);
+  const [proxySession, setProxySession] = useState<{
+    cookieKey: string;
+    sid: string;
+    ready: boolean;
+  }>({ cookieKey: '', sid: '', ready: true });
 
   useEffect(() => {
     detectRuntimeMode().then((m) => setIsStaticMode(m === 'static'));
   }, []);
+
+  useEffect(() => {
+    if (viewMode !== 'live' || isStaticMode || !page?.url) return;
+    const trimmedCookie = activeCookie.trim();
+    if (!trimmedCookie) {
+      setProxySession({ cookieKey: '', sid: '', ready: true });
+      return;
+    }
+
+    let cancelled = false;
+    setProxySession((prev) =>
+      prev.cookieKey === trimmedCookie && prev.sid
+        ? prev
+        : { cookieKey: trimmedCookie, sid: '', ready: false }
+    );
+
+    fetch('/api/web-proxy/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cookie: trimmedCookie }),
+    })
+      .then((r) => (r.ok ? r.json() : { sid: '' }))
+      .then((data: { sid?: string }) => {
+        if (!cancelled) {
+          setProxySession({
+            cookieKey: trimmedCookie,
+            sid: data.sid || '',
+            ready: true,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setProxySession({ cookieKey: trimmedCookie, sid: '', ready: true });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [viewMode, isStaticMode, page?.url, activeCookie]);
 
   const sanitizedHtml = useMemo(() => {
     if (!displayHtml) return '';
@@ -463,14 +511,21 @@ export const BrowserViewport: React.FC<BrowserViewportProps> = ({
           translate="no"
         >
           <div className="min-w-0 flex-1">
-            <span className="font-semibold">Kênh / Tài khoản đã quét được </span>
-            <span className="font-mono-code font-semibold tabular-nums text-blue-700 dark:text-blue-400">
-              {page.mediaItems.filter((i) => i.type === 'image').length} ảnh
-            </span>
-            <span> · </span>
-            <span className="font-mono-code font-semibold tabular-nums text-blue-700 dark:text-blue-400">
-              {page.mediaItems.filter((i) => i.type !== 'image').length} video
-            </span>
+            <div>
+              <span className="font-semibold">Kênh / Tài khoản đã quét được </span>
+              <span className="font-mono-code font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                {page.mediaItems.filter((i) => i.type === 'image').length} ảnh
+              </span>
+              <span> · </span>
+              <span className="font-mono-code font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+                {page.mediaItems.filter((i) => i.type !== 'image').length} video
+              </span>
+            </div>
+            {page.excerpt && (
+              <p className="mt-0.5 line-clamp-2 text-[11px] text-zinc-600 dark:text-zinc-400">
+                {page.excerpt}
+              </p>
+            )}
           </div>
           <button
             type="button"
@@ -533,6 +588,11 @@ export const BrowserViewport: React.FC<BrowserViewportProps> = ({
           <div className="flex items-center justify-between gap-2 border-b border-zinc-200 px-3.5 py-2 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
             <span className="truncate">
               Khung web gốc {adBlockEnabled ? '· Đã bật chặn quảng cáo' : ''}
+              {activeCookie.trim()
+                ? isStaticMode
+                  ? ' · Bản tĩnh không gắn được Cookie'
+                  : ' · Đang gắn Cookie phiên'
+                : ''}
             </span>
             <a
               href={page.url}
@@ -551,10 +611,17 @@ export const BrowserViewport: React.FC<BrowserViewportProps> = ({
               className="h-[72vh] w-full bg-white"
               sandbox="allow-same-origin allow-popups"
             />
+          ) : activeCookie.trim() && (!proxySession.ready || proxySession.cookieKey !== activeCookie.trim()) ? (
+            <div className="flex h-[72vh] items-center justify-center bg-white text-xs text-zinc-500">
+              <Loader2 className="mr-2 h-4 w-4 animate-spin text-blue-700" />
+              <span>Đang nạp Cookie phiên vào khung Web gốc...</span>
+            </div>
           ) : (
             <iframe
               title={page.title}
-              src={`/api/web-proxy?url=${encodeURIComponent(page.url)}&adblock=${adBlockEnabled ? '1' : '0'}`}
+              src={`/api/web-proxy?url=${encodeURIComponent(page.url)}&adblock=${adBlockEnabled ? '1' : '0'}${
+                proxySession.sid ? `&sid=${encodeURIComponent(proxySession.sid)}` : ''
+              }`}
               className="h-[72vh] w-full bg-white"
               sandbox="allow-same-origin allow-forms allow-popups"
             />

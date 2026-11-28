@@ -7,7 +7,7 @@ import {
   normalizePlatformMediaUrl,
 } from './platformMedia.ts';
 import { validateExternalUrl } from './security.ts';
-import { resolvePlatformChannelContent } from './channelResolvers.ts';
+import { detectChannelTarget, resolvePlatformChannelContent } from './channelResolvers.ts';
 
 const MOBILE_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
@@ -145,13 +145,40 @@ async function fetchRenderedHtmlFallback(targetUrl: string): Promise<string | nu
   }
 }
 
+export function canSkipHtmlPrefetch(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (SHORTENER_HOSTS.has(host)) return false;
+    const platform = detectPlatform(targetUrl);
+    if (platform === 'x') {
+      return /\/status\/\d+/.test(parsed.pathname) || detectChannelTarget(targetUrl, 'x') !== null;
+    }
+    if (platform === 'tiktok') {
+      return (
+        /\/(video|photo)\/\d+/.test(parsed.pathname) ||
+        detectChannelTarget(targetUrl, 'tiktok') !== null
+      );
+    }
+    if (platform === 'youtube') {
+      return (
+        extractYouTubeVideoId(targetUrl) !== null ||
+        detectChannelTarget(targetUrl, 'youtube') !== null
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export async function resolveShortUrlChain(
   startUrl: string,
   cookie?: string
 ): Promise<ResolvedUrlResult> {
   let currentUrl = startUrl;
   const redirectChain: string[] = [];
-  let collectedCookie = cookie || '';
+  let collectedCookie = cookie ? cookie.replace(/[\r\n\0]+/g, ' ').trim() : '';
 
   for (let hop = 0; hop < 8; hop += 1) {
     const parsed = await validateExternalUrl(currentUrl);
@@ -193,7 +220,28 @@ export async function resolveShortUrlChain(
       if (!loc) {
         break;
       }
-      const nextUrl = new URL(loc, parsed.toString()).href;
+      let nextUrl = new URL(loc, parsed.toString()).href;
+      try {
+        const nextParsed = new URL(nextUrl);
+        if (nextParsed.hostname.includes('pinterest.')) {
+          if (nextParsed.pathname.startsWith('/login') && nextParsed.searchParams.get('next')) {
+            const rawNext = nextParsed.searchParams.get('next') || '/';
+            const cleanTarget = new URL(rawNext, 'https://www.pinterest.com');
+            cleanTarget.searchParams.delete('invite_code');
+            cleanTarget.searchParams.delete('sender');
+            const candidate = cleanTarget.toString();
+            if (!redirectChain.includes(candidate)) {
+              nextUrl = candidate;
+            }
+          } else if (nextParsed.searchParams.has('invite_code') || nextParsed.searchParams.has('sender')) {
+            nextParsed.searchParams.delete('invite_code');
+            nextParsed.searchParams.delete('sender');
+            nextUrl = nextParsed.toString();
+          }
+        }
+      } catch {
+        // keep nextUrl
+      }
       currentUrl = nextUrl;
       continue;
     }

@@ -222,46 +222,58 @@ function isChallengeHtmlClient(html: string): boolean {
 }
 
 async function fetchTextViaCorsRelay(targetUrl: string): Promise<{ text: string; finalUrl: string }> {
-  const relays = [
-    async () => {
-      const resp = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}`);
+  const relayTasks = [
+    (async () => {
+      const resp = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(targetUrl)}`, {
+        signal: AbortSignal.timeout(6500),
+      });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as { contents?: string; status?: { url?: string } };
       if (!json.contents || isChallengeHtmlClient(json.contents)) {
         throw new Error('Blocked or empty response');
       }
       return { text: json.contents, finalUrl: json.status?.url || targetUrl };
-    },
-    async () => {
+    })(),
+    (async () => {
+      const resp = await fetch(`https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`, {
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const text = await resp.text();
+      if (!text || text.length < 200 || isChallengeHtmlClient(text)) throw new Error('Blocked');
+      return { text, finalUrl: targetUrl };
+    })(),
+    (async () => {
+      const resp = await fetch(`https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(targetUrl)}`, {
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const text = await resp.text();
+      if (!text || text.length < 200 || isChallengeHtmlClient(text)) throw new Error('Blocked');
+      return { text, finalUrl: targetUrl };
+    })(),
+    // Slight stagger on r.jina.ai so fast direct HTML relays win first when unblocked
+    (async () => {
+      await new Promise((r) => window.setTimeout(r, 350));
       const resp = await fetch(`https://r.jina.ai/${targetUrl}`, {
         headers: {
           'X-Return-Format': 'html',
           Accept: 'text/html',
         },
+        signal: AbortSignal.timeout(7500),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const text = await resp.text();
       if (!text || text.length < 200) throw new Error('Empty fallback HTML');
       return { text, finalUrl: targetUrl };
-    },
-    async () => {
-      const resp = await fetch(`https://corsproxy.io/?url=${encodeURIComponent(targetUrl)}`);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const text = await resp.text();
-      if (!text || isChallengeHtmlClient(text)) throw new Error('Blocked');
-      return { text, finalUrl: targetUrl };
-    },
+    })(),
   ];
 
-  let lastErr: Error | null = null;
-  for (const run of relays) {
-    try {
-      return await run();
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error('CORS relay failed');
-    }
+  try {
+    return await Promise.any(relayTasks);
+  } catch {
+    throw new Error('Không thể tải trang từ các máy chủ trung gian CORS trong chế độ tĩnh.');
   }
-  throw lastErr || new Error('Không thể tải trang từ trình duyệt tĩnh.');
 }
 
 function sanitizeClientHtml(container: Element, baseUrl: string): string {
@@ -368,7 +380,11 @@ export async function staticSearchWeb(query: string, site = ''): Promise<SearchR
   return results;
 }
 
-export async function staticBrowseUrl(queryOrUrl: string, adBlockEnabled: boolean): Promise<BrowseResult> {
+export async function staticBrowseUrl(
+  queryOrUrl: string,
+  adBlockEnabled: boolean,
+  hasUserCookie = false
+): Promise<BrowseResult> {
   const trimmed = queryOrUrl.trim();
   const normalizedUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   const platform = detectPlatformClient(normalizedUrl);
@@ -505,7 +521,10 @@ export async function staticBrowseUrl(queryOrUrl: string, adBlockEnabled: boolea
     let title = `YouTube Video (${ytId})`;
     let byline = 'YouTube';
     try {
-      const oe = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${ytId}`)}&format=json`);
+      const oe = await fetch(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${ytId}`)}&format=json`,
+        { signal: AbortSignal.timeout(5000) }
+      );
       if (oe.ok) {
         const j = (await oe.json()) as { title?: string; author_name?: string };
         if (j.title) title = j.title;
@@ -552,7 +571,9 @@ export async function staticBrowseUrl(queryOrUrl: string, adBlockEnabled: boolea
   // Fast path for TikTok via public CORS-enabled tikwm API
   if (platform === 'tiktok') {
     try {
-      const resp = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(normalizedUrl)}`);
+      const resp = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(normalizedUrl)}`, {
+        signal: AbortSignal.timeout(6500),
+      });
       if (resp.ok) {
         const json = (await resp.json()) as {
           code?: number;
@@ -627,15 +648,19 @@ export async function staticBrowseUrl(queryOrUrl: string, adBlockEnabled: boolea
     html = fetched.text;
     finalUrl = fetched.finalUrl || normalizedUrl;
   } catch {
-    // Graceful fallback when CORS relay fails: allow Live Web iframe viewing
-    const fallbackHtml = `<p>Trang web này chặn đọc nội dung qua CORS từ trình duyệt tĩnh. Bạn có thể chuyển sang tab <strong>Web gốc</strong> phía trên hoặc bấm liên kết bên dưới để mở trực tiếp.</p><p><a href="${normalizedUrl}" data-clip-link="${normalizedUrl}">${normalizedUrl}</a></p>`;
+    const cookieLimitationNote = hasUserCookie
+      ? '<p><strong>Lưu ý về Cookie:</strong> Bạn đang chạy bản <strong>GitHub Pages tĩnh</strong>. Do quy định bảo mật CORS của trình duyệt, trang tĩnh không thể gửi kèm header Cookie tới máy chủ đích — hãy chạy <code>npm start</code> trên máy tính hoặc dùng bản máy chủ để dùng Cookie.</p>'
+      : '';
+    const fallbackHtml = `${cookieLimitationNote}<p>Trang web này chặn đọc nội dung qua CORS từ trình duyệt tĩnh. Bạn có thể chuyển sang tab <strong>Web gốc</strong> phía trên hoặc bấm liên kết bên dưới để mở trực tiếp.</p><p><a href="${normalizedUrl}" data-clip-link="${normalizedUrl}">${normalizedUrl}</a></p>`;
     return {
       url: normalizedUrl,
       platform,
       title: new URL(normalizedUrl).hostname,
       byline: '',
       siteName: new URL(normalizedUrl).hostname,
-      excerpt: '',
+      excerpt: hasUserCookie
+        ? 'GitHub Pages tĩnh không thể gửi kèm Cookie — hãy chạy Server Mode (npm start) trên PC.'
+        : '',
       articleHtml: fallbackHtml,
       pageHtml: fallbackHtml,
       mediaItems: [],
@@ -1013,7 +1038,7 @@ export async function staticSaveMedia(input: {
   let blob: Blob | null = null;
   for (const candidate of [input.url, `https://api.allorigins.win/raw?url=${encodeURIComponent(input.url)}`]) {
     try {
-      const resp = await fetch(candidate);
+      const resp = await fetch(candidate, { signal: AbortSignal.timeout(7000) });
       if (!resp.ok) continue;
       const b = await resp.blob();
       if (b.size > 0 && !b.type.includes('text/html')) {

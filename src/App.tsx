@@ -705,6 +705,7 @@ export default function App() {
               isLoading={isLoadingPage}
               error={pageError}
               adBlockEnabled={adBlockEnabled}
+              activeCookie={page ? resolveCookieForUrl(cookieVault, page.url) : ''}
               viewMode={viewMode}
               onViewModeChange={handleViewModeChange}
               isTranslated={isTranslated}

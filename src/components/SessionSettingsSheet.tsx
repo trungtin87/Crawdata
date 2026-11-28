@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   ClipboardPaste,
   Cookie,
@@ -11,14 +12,17 @@ import {
   Sun,
   X,
 } from 'lucide-react';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   type CookiePlatform,
   type CookieVault,
   countCookiePairs,
+  inspectCookieQuality,
   mergeCookieHeaderStrings,
   parseUniversalCookieInput,
+  sanitizeCookieHeader,
 } from '../utils/cookieStore';
+import { detectRuntimeMode } from '../utils/staticBrowserEngine';
 
 interface SessionSettingsSheetProps {
   cookieVault: CookieVault;
@@ -91,7 +95,12 @@ export const SessionSettingsSheet: React.FC<SessionSettingsSheetProps> = ({
   const [selectedPlatform, setSelectedPlatform] = useState<CookiePlatform>('pinterest');
   const [importFeedback, setImportFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
   const [showGuide, setShowGuide] = useState(false);
+  const [isStaticMode, setIsStaticMode] = useState<boolean | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    detectRuntimeMode().then((m) => setIsStaticMode(m === 'static'));
+  }, []);
 
   const applyUniversalImport = (rawText: string, fallbackPlatform: CookiePlatform) => {
     const parsed = parseUniversalCookieInput(rawText, fallbackPlatform);
@@ -167,6 +176,10 @@ export const SessionSettingsSheet: React.FC<SessionSettingsSheetProps> = ({
 
   const activeValue = cookieVault[selectedPlatform];
   const activeCount = countCookiePairs(activeValue);
+  const cookieDiag = useMemo(
+    () => inspectCookieQuality(selectedPlatform, activeValue),
+    [selectedPlatform, activeValue]
+  );
 
   return (
     <div className="notranslate flex h-full flex-col bg-white dark:bg-zinc-900" translate="no">
@@ -281,20 +294,40 @@ export const SessionSettingsSheet: React.FC<SessionSettingsSheetProps> = ({
             Nhập <strong>1 lần</strong> — tự lưu trong trình duyệt &amp; tự gắn đúng Cookie khi bạn mở link Pinterest, X hoặc TikTok.
           </p>
 
+          {isStaticMode === true ? (
+            <div className="mt-2.5 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-xs leading-relaxed text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <div>
+                <p className="font-semibold">Đang chạy bản GitHub Pages tĩnh (không có máy chủ)</p>
+                <p className="mt-0.5">
+                  Dù cùng mở trên Chrome máy tính, quy chuẩn bảo mật CORS không cho trang tĩnh gửi kèm Cookie sang Pinterest/X/TikTok. Để Cookie hoạt động thật và tải siêu nhanh bằng IP máy tính, hãy chạy <code className="font-mono-code">npm start</code> trên máy hoặc mở bản có máy chủ.
+                </p>
+              </div>
+            </div>
+          ) : isStaticMode === false ? (
+            <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/50 dark:bg-emerald-950/25 dark:text-emerald-300">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              <span>Chế độ máy chủ đang bật · Cookie được gửi kèm trang web &amp; tab Web gốc.</span>
+            </div>
+          ) : null}
+
           {showGuide && (
             <div className="mt-2.5 space-y-2 rounded-xl border border-blue-200/80 bg-blue-50/70 p-3 text-xs leading-relaxed text-zinc-700 dark:border-blue-900/60 dark:bg-blue-950/30 dark:text-zinc-300">
               <p>
-                <strong>Vì sao không tự lấy được từ tab khác?</strong> Chrome khóa quyền đọc Cookie đăng nhập (<code className="font-mono-code">HttpOnly</code> như <code className="font-mono-code">_pinterest_sess</code>, <code className="font-mono-code">auth_token</code>) giữa các trang web khác nhau để bảo vệ tài khoản.
+                <strong>Vì sao cùng Chrome nhưng vẫn phải chép Cookie sang?</strong> Chrome cách ly hoàn toàn Cookie giữa các tên miền khác nhau (Same-Origin Policy) và ẩn khóa <code className="font-mono-code">HttpOnly</code> (<code className="font-mono-code">_pinterest_sess</code>, <code className="font-mono-code">auth_token</code>) khỏi JavaScript.
               </p>
               <p>
-                <strong>Cách chèn nhanh nhất (chỉ làm 1 lần):</strong>
+                <strong>Cách chèn chuẩn nhất trên Chrome máy tính (chỉ làm 1 lần):</strong>
               </p>
               <ul className="list-disc space-y-1 pl-4">
                 <li>
-                  <strong>Trên điện thoại Android:</strong> Mở Pinterest/X trên <strong>Edge, Kiwi hoặc Lemur</strong> có cài extension <em>Cookie-Editor</em> → bấm <strong>Export → JSON</strong> (hoặc <em>Get cookies.txt LOCALLY</em>) → quay lại đây bấm <strong>Dán &amp; tự nhận diện</strong> hoặc <strong>Nhập file</strong>.
+                  <strong>Cách 1 (Khuyên dùng):</strong> Cài extension <em>Cookie-Editor</em> trên Chrome → mở trang X / Pinterest → bấm <strong>Export → JSON</strong> → quay lại đây bấm <strong>Dán &amp; tự nhận diện</strong>.
                 </li>
                 <li>
-                  <strong>Trên máy tính:</strong> Nhấn <code className="font-mono-code">F12</code> ở trang Pinterest/X → tab <strong>Network</strong> → chuột phải vào 1 yêu cầu → <strong>Copy as cURL</strong> rồi bấm <strong>Dán &amp; tự nhận diện</strong> (ứng dụng tự trích chuỗi Cookie).
+                  <strong>Cách 2 (Không cần cài thêm):</strong> Ở tab X / Pinterest, bấm <code className="font-mono-code">F12</code> → <strong>Application → Cookies</strong> → chọn tất cả dòng (<code className="font-mono-code">Ctrl+A</code> → <code className="font-mono-code">Ctrl+C</code>), <em>hoặc</em> sang tab <strong>Network</strong> → chuột phải 1 yêu cầu → <strong>Copy as cURL (bash/cmd)</strong> / <strong>Copy as fetch</strong> → bấm <strong>Dán &amp; tự nhận diện</strong>.
+                </li>
+                <li>
+                  <strong>Lưu ý chống bot Cloudflare:</strong> Nếu trang web dùng Cloudflare kiểm tra IP + trình duyệt (<code className="font-mono-code">cf_clearance</code>), hãy chạy <code className="font-mono-code">npm start</code> trực tiếp trên máy tính để dùng chung IP với Chrome của bạn.
                 </li>
               </ul>
             </div>
@@ -364,10 +397,10 @@ export const SessionSettingsSheet: React.FC<SessionSettingsSheetProps> = ({
             })}
           </div>
 
-          <div className="mt-2 flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
-            <span className="tabular-nums">
+          <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+            <span className="truncate tabular-nums">
               {activeCount > 0
-                ? `Đang lưu ${activeCount} mục cho ${PLATFORM_NAMES[selectedPlatform]}`
+                ? `Đang lưu ${activeCount} mục (${cookieDiag.keyPreview}${cookieDiag.keyCount > 5 ? ', ...' : ''})`
                 : `Chưa có Cookie ${PLATFORM_NAMES[selectedPlatform]}`}
             </span>
             {activeValue && (
@@ -377,12 +410,19 @@ export const SessionSettingsSheet: React.FC<SessionSettingsSheetProps> = ({
                   onCookieVaultChange({ ...cookieVault, [selectedPlatform]: '' });
                   setImportFeedback(null);
                 }}
-                className="font-medium text-red-600 hover:underline dark:text-red-400"
+                className="shrink-0 font-medium text-red-600 hover:underline dark:text-red-400"
               >
                 Xóa mục này
               </button>
             )}
           </div>
+
+          {cookieDiag.warning && (
+            <div className="mt-1.5 flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] leading-snug text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>{cookieDiag.warning}</span>
+            </div>
+          )}
 
           <textarea
             id="session-cookie-input"
@@ -390,17 +430,20 @@ export const SessionSettingsSheet: React.FC<SessionSettingsSheetProps> = ({
             value={activeValue}
             onChange={(e) => {
               const raw = e.target.value;
-              // If user pastes JSON, Netscape cookies.txt, or cURL directly, auto-convert cleanly!
               const looksStructured =
                 raw.trim().startsWith('[') ||
                 raw.trim().startsWith('{') ||
                 raw.includes('\t') ||
                 /^\s*curl\s+/i.test(raw) ||
+                /["']cookie["']\s*:/i.test(raw) ||
                 /^cookie:\s*/im.test(raw);
               if (looksStructured) {
                 if (applyUniversalImport(raw, selectedPlatform)) return;
               }
-              onCookieVaultChange({ ...cookieVault, [selectedPlatform]: raw });
+              onCookieVaultChange({
+                ...cookieVault,
+                [selectedPlatform]: sanitizeCookieHeader(raw),
+              });
             }}
             placeholder={COOKIE_PLATFORMS.find((p) => p.id === selectedPlatform)?.placeholder}
             className="mt-1.5 w-full rounded-xl border border-zinc-200 bg-zinc-50 p-3 font-mono-code text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-blue-600 focus:outline-none dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-100"
